@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <rect x="6" y="6" width="116" height="116" rx="26" fill="#1565c0"/>
+  <!-- cap body -->
+  <path d="M38 62 L38 80 C38 88 51 94 64 94 C77 94 90 88 90 80 L90 62 L64 74 Z" fill="#ffffff" opacity="0.85"/>
+  <!-- board -->
+  <path d="M64 32 L112 54 L64 76 L16 54 Z" fill="#ffffff"/>
+  <!-- tassel -->
+  <path d="M64 54 L100 64 L100 86" fill="none" stroke="#ffca28" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="64" cy="54" r="4" fill="#ffca28"/>
+  <rect x="96" y="84" width="8" height="12" rx="3" fill="#ffca28"/>
+</svg>

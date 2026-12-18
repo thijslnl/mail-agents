@@ -1,0 +1,6 @@
+caldav>=1.4
+icalendar>=6.0
+beautifulsoup4>=4.12
+requests>=2.31
+tzdata
+pypdf>=5.0

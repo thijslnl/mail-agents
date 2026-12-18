@@ -1,0 +1,12 @@
+# secrets and personal data never go into git
+.env
+.env.*
+!.env.example
+!.env.prive.example
+data/
+*.db
+*.ics
+*.pdf
+*.log
+__pycache__/
+*.pyc

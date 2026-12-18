@@ -1,0 +1,21 @@
+services:
+  schoolagent:
+    build: .
+    image: mail-agents
+    container_name: schoolagent
+    restart: unless-stopped
+    env_file: .env
+    mem_limit: 512m
+    volumes:
+      - ./data/school:/data
+
+  priveagent:
+    build: .
+    image: mail-agents
+    container_name: priveagent
+    command: ["python", "priveagent.py"]
+    restart: unless-stopped
+    env_file: .env.prive
+    mem_limit: 256m
+    volumes:
+      - ./data/prive:/data
