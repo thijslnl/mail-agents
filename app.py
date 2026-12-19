@@ -28,6 +28,7 @@ import caldav
 from caldav.lib import error as caldav_error
 import requests
 
+import mailsafety
 import socialschools
 from bs4 import BeautifulSoup
 from icalendar import Alarm, Calendar, Event
@@ -80,6 +81,11 @@ NOTIFY_MAX_AGE_HOURS = int(E("NOTIFY_MAX_AGE_HOURS", "48"))  # older mails: cale
 
 # groups of your own child(ren), e.g. "3,4": items explicitly meant only for other groups are skipped
 GROEPEN = {int(x) for x in re.findall(r"\d+", E("GROEPEN", ""))}
+# sender check (see mailsafety.py): only mail from these domains (empty = any), and what to do with mail whose
+# sender cannot be verified (needs AUTHSERV_ID): "skip" it or process it with a "warn"ing
+SENDER_DOMAINS = [x.strip().lower() for x in E("SENDER_DOMAINS", "socialschools.eu").split(",") if x.strip()]
+UNVERIFIED_SENDER = E("UNVERIFIED_SENDER", "skip").strip().lower()
+MAX_ITEMS_PER_MAIL = int(E("MAX_ITEMS_PER_MAIL", "15"))
 
 SS_USER = E("SS_USER", "")
 SS_PASSWORD = E("SS_PASSWORD", "")
@@ -185,6 +191,90 @@ def app_link(msg: email.message.Message) -> str:
     return next((u for u in links if "/communityposts/" in u), links[0] if links else "")
 
 
+_MAAND = {"jan": 1, "feb": 2, "mrt": 3, "maa": 3, "mar": 3, "apr": 4, "mei": 5, "may": 5, "jun": 6, "jul": 7,
+          "aug": 8, "sep": 9, "okt": 10, "oct": 10, "nov": 11, "dec": 12}
+
+
+def date_matches(datum: str, tekst: str) -> bool:
+    """The quoted date text must agree with the ISO date (day, month and, if given, year).
+    Text without a day number ("morgen", "zaterdag") cannot be checked and passes."""
+    try:
+        d = date.fromisoformat(datum.strip())
+    except ValueError:
+        return False
+    t = tekst.lower()
+    found = []
+    for y, mo, da in re.findall(r"\b(\d{4})-(\d{1,2})-(\d{1,2})\b", t):
+        found.append((int(da), int(mo), int(y)))
+    for da, mo, y in re.findall(r"\b(\d{1,2})[-/.](\d{1,2})(?:[-/.](\d{2,4}))?\b", t):
+        found.append((int(da), int(mo), int(y) + (2000 if len(y) == 2 else 0) if y else None))
+    for da, mon, y in re.findall(r"\b(\d{1,2})(?:e|st|nd|rd|th)?\s+(?:of\s+)?([a-z]{3})[a-z]*\.?,?(?:\s+(\d{4}))?", t):
+        if mon in _MAAND:
+            found.append((int(da), _MAAND[mon], int(y) if y else None))
+    for mon, da, y in re.findall(r"\b([a-z]{3})[a-z]*\.?\s+(\d{1,2}),?(?:\s+(\d{4}))?", t):
+        if mon in _MAAND:
+            found.append((int(da), _MAAND[mon], int(y) if y else None))
+    # lists and ranges: "26 & 27 januari", "26 en 27 jan", "26-27 januari", "1 t/m 3 april 2027"
+    for da1, da2, mon, y in re.findall(r"\b(\d{1,2})(?:e)?\s*(?:&|en|t/m|tot en met|tot|-|–|,)\s*(\d{1,2})(?:e)?\s+"
+                                       r"([a-z]{3})[a-z]*\.?,?(?:\s+(\d{4}))?", t):
+        if mon in _MAAND:
+            lo, hi = sorted((int(da1), int(da2)))
+            found += [(x, _MAAND[mon], int(y) if y else None) for x in range(lo, hi + 1)]
+    found = [(da, mo, y) for da, mo, y in found if 1 <= da <= 31 and 1 <= mo <= 12]   # "10.00" is a time
+    if not found:
+        return True
+    return any(da == d.day and mo == d.month and (y is None or y == d.year) for da, mo, y in found)
+
+
+def date_guard(items: list[dict], text: str) -> list[dict]:
+    """Drop items whose date is not backed by the mail: datum_tekst must be literally in the text and agree
+    with datum (guards against invented dates and dates taken from the wrong sentence)."""
+    flat = " ".join(text.split()).lower()
+    kept = []
+    for it in items:
+        dt = " ".join((it.get("datum_tekst") or "").split()).lower()
+        if not dt or dt not in flat:
+            log.info("skip '%s' %s: date text %r not in the mail", it.get("titel"), it.get("datum"), dt)
+            continue
+        if not date_matches(it.get("datum") or "", dt):
+            log.info("skip '%s' %s: date does not match the quoted %r", it.get("titel"), it.get("datum"), dt)
+            continue
+        kept.append(it)
+    return kept
+
+
+def check_sender(msg, subject: str = "") -> str | None:
+    """None = skip this mail; "" = sender verified; otherwise a warning line for the calendar and the push."""
+    dom = mailsafety.from_domain(msg.get("From", ""))
+    if SENDER_DOMAINS and not any(mailsafety.aligned(d, dom) for d in SENDER_DOMAINS):
+        log.warning("skip '%s': sender domain %s is not in SENDER_DOMAINS", subject, dom or "?")
+        return None
+    ok, why = mailsafety.sender_verified(msg)
+    if ok:
+        return ""
+    if UNVERIFIED_SENDER == "warn":
+        log.info("'%s' from %s: %s -> processed with a warning", subject, dom, why)
+        return f"⚠️ Afzender niet geverifieerd ({dom or 'onbekend'})"
+    log.warning("skip '%s' from %s: %s", subject, dom, why)
+    return None
+
+
+def sanitize_items(items: list[dict], m: dict) -> list[dict]:
+    """LLM output is untrusted: cap the number of items, no links in titles, only links that are in the mail."""
+    src = (m.get("body") or "") + " " + " ".join(a.get("text", "") for a in m.get("attachments") or [])
+    if len(items) > MAX_ITEMS_PER_MAIL:
+        log.warning("'%s': %d items, keeping the first %d", m.get("subject"), len(items), MAX_ITEMS_PER_MAIL)
+    out = []
+    for it in items[:MAX_ITEMS_PER_MAIL]:
+        it["titel"] = " ".join(mailsafety.no_links(it.get("titel") or "").split())[:80]
+        for k in ("details", "citaat"):
+            it[k] = mailsafety.known_links(it.get(k) or "", src)[:600]
+        if m.get("warn"):
+            it["details"] = f"{m['warn']}\n{it['details']}".strip()
+        out.append(it)
+    return out
+
+
 def fetch_new(con: sqlite3.Connection) -> list[dict]:
     since = (today() - timedelta(days=LOOKBACK_DAYS)).strftime("%d-%b-%Y")
     out = []
@@ -206,11 +296,18 @@ def fetch_new(con: sqlite3.Connection) -> list[dict]:
                 if msgid in seen or con.execute("SELECT 1 FROM messages WHERE msgid=?", (msgid,)).fetchone():
                     continue
                 seen.add(msgid)
+                subject = " ".join(_decode(msg.get("Subject")).split())
+                warn = check_sender(msg, subject)
+                if warn is None:
+                    con.execute("INSERT OR REPLACE INTO messages VALUES (?,?,?,?)",
+                                (msgid, subject, datetime.now(TZ).isoformat(), 0))
+                    con.commit()
+                    continue
                 try:
                     sent = parsedate_to_datetime(msg.get("Date")).astimezone(TZ)
                 except Exception:
                     sent = datetime.now(TZ)
-                out.append({"msgid": msgid, "subject": " ".join(_decode(msg.get("Subject")).split()),
+                out.append({"msgid": msgid, "subject": subject, "warn": warn,
                             "sender": _decode(msg.get("From")), "sent": sent, "body": body_text(msg),
                             "link": app_link(msg)})
     return out
@@ -231,14 +328,15 @@ SCHEMA = {
                               "enum": ["activiteit", "meenemen", "deadline", "vrij", "betalen", "overig"]},
                     "titel": {"type": "string"},
                     "datum": {"type": "string"},
+                    "datum_tekst": {"type": "string"},
                     "start_tijd": {"type": "string"},
                     "eind_tijd": {"type": "string"},
                     "details": {"type": "string"},
                     "groep_of_kind": {"type": "string"},
                     "citaat": {"type": "string"},
                 },
-                "required": ["soort", "titel", "datum", "start_tijd", "eind_tijd", "details", "groep_of_kind",
-                             "citaat"],
+                "required": ["soort", "titel", "datum", "datum_tekst", "start_tijd", "eind_tijd", "details",
+                             "groep_of_kind", "citaat"],
             },
         },
     },
@@ -266,6 +364,9 @@ Regels:
   "morgen", "maandag", "volgende week dinsdag", "a.s. vrijdag" zijn relatief aan de verzenddatum.
   Staat er alleen "volgende week" zonder dag, gebruik dan de maandag van die week.
   Een datum zonder jaartal ligt na de verzenddatum: "4 januari" in een mail uit december is volgend jaar.
+- datum_tekst: het stukje tekst waar die datum LETTERLIJK staat, exact overgenomen uit het bericht of de
+  bijlage ("woensdag 16 december", "16-12", "morgen", "volgende week dinsdag"). Staat er voor een item
+  geen datum in de tekst, dan is het GEEN item: verzin geen datum en gebruik niet de verzenddatum.
 - Alleen dingen die NA het verzendmoment gebeuren. Wat al gebeurd is ("vandaag waren de kinderen
   vrij", "deze week hebben we ...") is een terugblik: overslaan.
 - Iets dat "mogelijk" of "nog niet zeker" is: overslaan. Liever niets dan iets onzekers of verzonnen.
@@ -288,10 +389,9 @@ Regels:
   daar de verplichtingen uit (nieuwsbrieven bevatten vaak meerdere data). Dezelfde zaak die zowel in
   het bericht als in de bijlage staat is één item.
 
-Onderwerp: {subject}
+{fence_rule}
 
-Bericht:
-{body}
+{mail}
 """
 
 # Social Schools footer/link lines; markers tell whether attachments or an event (RSVP) are present
@@ -323,8 +423,12 @@ def extract(m: dict, model: str | None = None) -> dict:
     sent = m["sent"]
     prompt = PROMPT.format(sent=f"{nl_date(sent.date())} {sent:%H:%M}", calendar=calendar_table(sent.date()),
                            heeft_bijlage="ja" if heeft_bijlage else "nee",
-                           subject=m["subject"], body=strip_footer(m["body"]) + attachment_block(m))
+                           fence_rule=mailsafety.FENCE_RULE,
+                           mail=mailsafety.fence(f"Onderwerp: {m['subject']}\n\nBericht:\n"
+                                                 + strip_footer(m["body"]) + attachment_block(m)))
     res = _llm(prompt, model)
+    res["items"] = date_guard(res.get("items", []),
+                              f"{m['subject']} {strip_footer(m['body'])} {attachment_block(m)}")
     # the footer marker is reliable; do not let the model guess about attachments
     res["bijlage_in_app"] = heeft_bijlage
     if heeft_bijlage:
@@ -544,7 +648,7 @@ def store_items(con, items: list[dict], links: list[tuple], m: dict, bijlage_not
             else:
                 kids_of_new.setdefault(n, []).append(it["titel"])
         elif ln[0] == "dup":
-            e, aanv = ex[ln[1]], ln[2]
+            e, aanv = ex[ln[1]], mailsafety.known_links(ln[2], m.get("body") or "")[:300]
             changes = []
             if it["start_tijd"] and not e["start"] and e["parent"] is None:
                 con.execute("UPDATE items SET start=?, eind=? WHERE id=?", (it["start_tijd"], it["eind_tijd"], e["id"]))
@@ -796,6 +900,8 @@ def get_calendar():
 
 # ---------------------------------------------------------------- notify
 def notify(title: str, message: str) -> None:
+    click = re.search(r"https://app\.socialschools\.eu/\S+", message)
+    title, message = mailsafety.no_links(title)[:120], mailsafety.no_links(message)[:2000]
     if DRY_RUN:
         log.info("[dry-run notify] %s: %s", title, message)
         return
@@ -813,9 +919,8 @@ def notify(title: str, message: str) -> None:
             base, topic = NTFY_URL.rstrip("/").rsplit("/", 1)
             h = {"Authorization": f"Bearer {NTFY_TOKEN}"} if NTFY_TOKEN else {}
             body = {"topic": topic, "title": title, "message": message, "tags": ["school"]}
-            link = re.search(r"https://app\.socialschools\.eu/\S+", message)
-            if link:
-                body["click"] = link.group(0)
+            if click:
+                body["click"] = click.group(0)
             requests.post(base, json=body, headers=h, timeout=15).raise_for_status()
             log.info("push sent via ntfy: %s", title)
         except Exception as e:
@@ -913,7 +1018,7 @@ def run_once() -> None:
             bijlage = (res.get("bijlage_omschrijving") or "bijlage").strip()
         note = (f"📎 Bijlage (meegelezen): {bijlage}" if gelezen else f"📎 Bijlage in Social Schools-app: {bijlage}") \
             if bijlage else ""
-        items = clean_items(res.get("items", []))
+        items = clean_items(sanitize_items(res.get("items", []), m))
         try:
             links = link_items(con, items, m["subject"])
             lines, updated, touched = store_items(con, items, links, m, note)

@@ -6,6 +6,13 @@ services:
     restart: unless-stopped
     env_file: .env
     mem_limit: 512m
+    # unprivileged and read-only: only /data and /tmp are writable; the data folder must be owned by 99:100
+    # (sudo chown -R 99:100 data) or by the user you put here
+    user: "99:100"
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
     volumes:
       - ./data/school:/data
 
@@ -17,5 +24,12 @@ services:
     restart: unless-stopped
     env_file: .env.prive
     mem_limit: 256m
+    # unprivileged and read-only: only /data and /tmp are writable; the data folder must be owned by 99:100
+    # (sudo chown -R 99:100 data) or by the user you put here
+    user: "99:100"
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
     volumes:
       - ./data/prive:/data

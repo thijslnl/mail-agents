@@ -24,8 +24,11 @@ from email.utils import parsedate_to_datetime
 os.environ.setdefault("AGENT_NAME", "priveagent")
 os.environ.setdefault("CATEGORY", "Prive")
 os.environ.setdefault("LOOKBACK_DAYS", "14")
+os.environ.setdefault("SENDER_DOMAINS", "")          # any sender ...
+os.environ.setdefault("UNVERIFIED_SENDER", "warn")   # ... unverified ones get a warning instead of being skipped
 
 import app  # noqa: E402  (reads the environment above)
+import mailsafety  # noqa: E402
 from app import E, TZ, log  # noqa: E402
 
 sys.modules.setdefault("priveagent", sys.modules[__name__])  # factuur.py imports helpers from here
@@ -93,11 +96,9 @@ Regels:
 - citaat: de letterlijke zin(nen) uit de mail waarop het item gebaseerd is (max 400 tekens).
 - Twee verschillende dingen zijn twee items; details van hetzelfde ding horen in details.
 
-Van: {sender}
-Onderwerp: {subject}
+{fence_rule}
 
-Bericht:
-{body}
+{mail}
 """
 
 LINK_PROMPT = """Je ordent een persoonlijke agenda. Per dag komt er één verzamelitem voor de hele dag, plus een
@@ -127,32 +128,7 @@ Geef voor ELK nieuw item (N0 t/m N{last}) een regel terug.
 app.LINK_PROMPT = LINK_PROMPT
 
 
-_MAAND = {"jan": 1, "feb": 2, "mrt": 3, "maa": 3, "mar": 3, "apr": 4, "mei": 5, "may": 5, "jun": 6, "jul": 7,
-          "aug": 8, "sep": 9, "okt": 10, "oct": 10, "nov": 11, "dec": 12}
-
-
-def date_matches(datum: str, tekst: str) -> bool:
-    """The quoted date text must agree with the ISO date (day, month and, if given, year).
-    Text without a day number ("morgen", "zaterdag") cannot be checked and passes."""
-    try:
-        d = date.fromisoformat(datum.strip())
-    except ValueError:
-        return False
-    t = tekst.lower()
-    found = []
-    for y, mo, da in re.findall(r"\b(\d{4})-(\d{1,2})-(\d{1,2})\b", t):
-        found.append((int(da), int(mo), int(y)))
-    for da, mo, y in re.findall(r"\b(\d{1,2})[-/.](\d{1,2})(?:[-/.](\d{2,4}))?\b", t):
-        found.append((int(da), int(mo), int(y) + (2000 if len(y) == 2 else 0) if y else None))
-    for da, mon, y in re.findall(r"\b(\d{1,2})(?:e|st|nd|rd|th)?\s+(?:of\s+)?([a-z]{3})[a-z]*\.?,?(?:\s+(\d{4}))?", t):
-        if mon in _MAAND:
-            found.append((int(da), _MAAND[mon], int(y) if y else None))
-    for mon, da, y in re.findall(r"\b([a-z]{3})[a-z]*\.?\s+(\d{1,2}),?(?:\s+(\d{4}))?", t):
-        if mon in _MAAND:
-            found.append((int(da), _MAAND[mon], int(y) if y else None))
-    if not found:
-        return True
-    return any(da == d.day and mo == d.month and (y is None or y == d.year) for da, mo, y in found)
+date_matches = app.date_matches   # shared with the school agent (app.py)
 
 
 def excluded(sender: str) -> bool:
@@ -189,11 +165,18 @@ def fetch_new(con) -> list[dict]:
                 if msgid in seen or con.execute("SELECT 1 FROM messages WHERE msgid=?", (msgid,)).fetchone():
                     continue
                 seen.add(msgid)
+                subject = " ".join(app._decode(msg.get("Subject")).split())
+                warn = app.check_sender(msg, subject)
+                if warn is None:
+                    con.execute("INSERT OR REPLACE INTO messages VALUES (?,?,?,?)",
+                                (msgid, subject, datetime.now(TZ).isoformat(), 0))
+                    con.commit()
+                    continue
                 try:
                     sent = parsedate_to_datetime(msg.get("Date")).astimezone(TZ)
                 except Exception:
                     sent = datetime.now(TZ)
-                out.append({"msgid": msgid, "subject": " ".join(app._decode(msg.get("Subject")).split()),
+                out.append({"msgid": msgid, "subject": subject, "warn": warn,
                             "sender": sender, "sent": sent, "body": app.body_text(msg), "link": "",
                             "folder": folder})
     return out
@@ -202,25 +185,15 @@ def fetch_new(con) -> list[dict]:
 def extract(m: dict) -> list[dict]:
     sent = m["sent"]
     prompt = PROMPT.format(sent=f"{app.nl_date(sent.date())} {sent:%H:%M}", calendar=app.calendar_table(sent.date()),
-                           sender=m["sender"], subject=m["subject"], body=m["body"])
+                           fence_rule=mailsafety.FENCE_RULE,
+                           mail=mailsafety.fence(f"Van: {m['sender']}\nOnderwerp: {m['subject']}\n\nBericht:\n{m['body']}"))
     items = app._llm(prompt, schema=SCHEMA, name="prive_items").get("items", [])
-    flat = " ".join(m["body"].split()).lower() + " " + m["subject"].lower()
-    kept = []
-    for it in items:
-        dt = " ".join((it.get("datum_tekst") or "").split()).lower()
-        if not dt or dt not in flat:      # guard against invented dates
-            log.info("skip '%s' %s: date text %r not in the mail", it.get("titel"), it.get("datum"), dt)
-            continue
-        if not date_matches(it.get("datum") or "", dt):
-            log.info("skip '%s' %s: date does not match the quoted %r", it.get("titel"), it.get("datum"), dt)
-            continue
-        kept.append(it)
-    items = kept
+    items = app.date_guard(items, f"{m['body']} {m['subject']}")
     for it in items:
         loc = (it.get("locatie") or "").strip()
         if loc and loc.lower() not in (it.get("details") or "").lower():
             it["details"] = f"{(it.get('details') or '').strip()}\n📍 {loc}".strip()
-    return items
+    return app.sanitize_items(items, m)
 
 
 def run_once() -> None:
@@ -252,7 +225,7 @@ def run_once() -> None:
         if (lines or updated) and fresh:
             title = " + ".join(x for x in (f"{len(lines)} nieuw" if lines else "",
                                            f"{len(updated)} aangevuld" if updated else "") if x)
-            app.notify(f"Agenda: {title}", f"{m['subject']}\n" + "\n".join(lines + [f"➕ {u}" for u in updated]))
+            app.notify(f"{'⚠️ ' if m.get('warn') else ''}Agenda: {title}", f"{m['subject']}\n" + "\n".join(lines + [f"➕ {u}" for u in updated]))
         con.execute("INSERT OR REPLACE INTO messages VALUES (?,?,?,?)",
                     (m["msgid"], m["subject"], datetime.now(TZ).isoformat(), len(lines)))
         con.commit()

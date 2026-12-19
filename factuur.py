@@ -25,11 +25,14 @@ from datetime import date, datetime, timedelta
 from email.utils import parsedate_to_datetime
 from urllib.parse import urljoin, urlparse
 
+import certifi
 import requests
+import urllib3
 from bs4 import BeautifulSoup
 
 import app
 import socialschools
+import mailsafety
 from app import E, TZ, log
 
 SEAFILE_URL = E("SEAFILE_URL", "").rstrip("/")
@@ -38,6 +41,10 @@ SEAFILE_DIR = "/" + E("SEAFILE_DIR", "/").strip("/")
 LOOKBACK = int(E("FACTUUR_LOOKBACK_DAYS", str(app.LOOKBACK_DAYS)))
 LOCAL_DIR = E("FACTUUR_LOCAL_DIR", "")
 MAX_FILE = 25 * 1024 * 1024
+MAX_PER_MAIL = 5
+# a stored PDF must look like an invoice by itself, whatever the LLM was told by the mail
+INVOICE_TEXT = re.compile(r"factu|invoice|rechnung|receipt|kwitantie|kassabon|btw|vat\b|ust|totaal|total|"
+                          r"te betalen|amount|bedrag", re.I)
 FILE_EXT = {"application/pdf": "pdf", "image/jpeg": "jpg", "image/png": "png", "image/heic": "heic"}
 
 KEYWORDS = re.compile(r"factu|invoice|rekening|receipt|kwitantie|betaalbewijs|aankoopbewijs|nota\b|"
@@ -92,18 +99,9 @@ Geef per factuur:
   om je factuur te bekijken"), false voor een bijlage of een directe downloadlink.
 Geen factuur in deze mail: een lege lijst.
 
-Van: {sender}
-Onderwerp: {subject}
-Verzonden: {sent}
+{fence_rule}
 
-Bijlagen (nummer | bestandsnaam | type | grootte | begin van de tekst):
-{bijlagen}
-
-Links (nummer | linktekst | domein):
-{links}
-
-Bericht:
-{body}
+{mail}
 """
 
 
@@ -155,37 +153,52 @@ def links(msg) -> list[dict]:
 
 
 # ---------------------------------------------------------------- downloads
-def _public(host: str) -> bool:
+def public_ip(host: str) -> str | None:
+    """Resolve once; the address is only usable if EVERY address of the host is public (no LAN, no localhost)."""
     try:
-        infos = socket.getaddrinfo(host, None)
+        ips = [i[4][0] for i in socket.getaddrinfo(host, 443, proto=socket.IPPROTO_TCP)]
     except OSError:
-        return False
-    return all(ipaddress.ip_address(i[4][0]).is_global for i in infos)
+        return None
+    if not ips or not all(ipaddress.ip_address(ip).is_global for ip in ips):
+        return None
+    return next((ip for ip in ips if ":" not in ip), ips[0])
+
+
+def _get(url: str, ip: str):
+    """GET over TLS to exactly this IP (the one that was checked), certificate checked for the host name."""
+    u = urlparse(url)
+    pool = urllib3.HTTPSConnectionPool(ip, u.port or 443, server_hostname=u.hostname, assert_hostname=u.hostname,
+                                       cert_reqs="CERT_REQUIRED", ca_certs=certifi.where(),
+                                       timeout=urllib3.Timeout(connect=15, read=30), retries=False)
+    path = (u.path or "/") + (f"?{u.query}" if u.query else "")
+    return pool.urlopen("GET", path, redirect=False, preload_content=False,
+                        headers={"Host": u.netloc.split("@")[-1], "User-Agent": "Mozilla/5.0 (factuur-agent)"})
 
 
 def download(url: str) -> tuple[bytes, str] | None:
-    """Follow redirects by hand (every hop must be https to a public host); return (data, ctype) for a PDF."""
-    s = requests.Session()
-    s.headers["User-Agent"] = "Mozilla/5.0 (factuur-agent)"
+    """Follow redirects by hand (every hop must be https to a public host, and the connection goes to the
+    address that was checked, so a DNS answer cannot change in between); return (data, ctype) for a PDF."""
     for _ in range(8):
         u = urlparse(url)
-        if u.scheme != "https" or not u.hostname or not _public(u.hostname):
+        ip = public_ip(u.hostname) if u.scheme == "https" and u.hostname else None
+        if not ip:
             log.info("factuur: link skipped (not https/public): %s", u.hostname)
             return None
-        r = s.get(url, timeout=30, allow_redirects=False, stream=True)
-        if r.is_redirect or r.status_code in (301, 302, 303, 307, 308):
-            url = urljoin(url, r.headers.get("Location", ""))
-            continue
-        if r.status_code != 200:
-            return None
-        data = b""
-        for chunk in r.iter_content(64 * 1024):
-            data += chunk
-            if len(data) > MAX_FILE:
+        r = _get(url, ip)
+        try:
+            if r.status in (301, 302, 303, 307, 308):
+                url = urljoin(url, r.headers.get("Location", ""))
+                continue
+            if r.status != 200:
                 return None
-        if data[:5] == b"%PDF-":
-            return data, "application/pdf"
-        return None
+            data = b""
+            for chunk in r.stream(64 * 1024):
+                data += chunk
+                if len(data) > MAX_FILE:
+                    return None
+        finally:
+            r.release_conn()
+        return (data, "application/pdf") if data[:5] == b"%PDF-" else None
     return None
 
 
@@ -272,7 +285,7 @@ def clean_name(s: str) -> str:
 
 
 def _date(it: dict, texts: str, sent: datetime) -> date:
-    from priveagent import date_matches
+    date_matches = app.date_matches
     dt = " ".join((it.get("datum_tekst") or "").split()).lower()
     try:
         d = date.fromisoformat((it.get("factuurdatum") or "").strip())
@@ -286,23 +299,30 @@ def _date(it: dict, texts: str, sent: datetime) -> date:
 
 def handle(con, m: dict, msg, fresh: bool) -> list[str]:
     """Returns the lines for the push message."""
+    warn = app.check_sender(msg, m["subject"])
+    if warn is None:
+        return []
+    m["warn"] = warn
     atts, lnks = attachments(msg), links(msg)
     if not atts and not lnks:
         return []
     body = app.body_text(msg)
     sent = m["sent"]
-    prompt = PROMPT.format(
-        sender=m["sender"], subject=m["subject"], sent=f"{sent:%Y-%m-%d %H:%M}",
-        bijlagen="\n".join(f"B{i} | {a['name']} | {a['ctype']} | {len(a['data']) // 1024} kB | "
-                           f"{' '.join(a['text'].split())[:1200]}" for i, a in enumerate(atts)) or "(geen)",
-        links="\n".join(f"L{i} | {x['text']} | {urlparse(x['url']).hostname}" for i, x in enumerate(lnks)) or "(geen)",
-        body=body[:8000])
+    bijlagen = "\n".join(f"B{i} | {a['name']} | {a['ctype']} | {len(a['data']) // 1024} kB | "
+                         f"{' '.join(a['text'].split())[:1200]}" for i, a in enumerate(atts)) or "(geen)"
+    links_txt = "\n".join(f"L{i} | {x['text']} | {urlparse(x['url']).hostname}" for i, x in enumerate(lnks)) or "(geen)"
+    prompt = PROMPT.format(fence_rule=mailsafety.FENCE_RULE, mail=mailsafety.fence(
+        f"Van: {m['sender']}\nOnderwerp: {m['subject']}\nVerzonden: {sent:%Y-%m-%d %H:%M}\n\n"
+        f"Bijlagen (nummer | bestandsnaam | type | grootte | begin van de tekst):\n{bijlagen}\n\n"
+        f"Links (nummer | linktekst | domein):\n{links_txt}\n\nBericht:\n{body[:8000]}"))
     found = app._llm(prompt, schema=SCHEMA, name="facturen").get("facturen", [])
     log.info("factuur: '%s' (%s): %d attachment(s), %d link(s) -> %s", m["subject"], m["sender"], len(atts),
              len(lnks), [(x.get("bron"), x.get("bedrijf"), x.get("factuurdatum")) for x in found] or "no invoice")
     texts = " ".join((body + " " + m["subject"] + " " + " ".join(a["text"] for a in atts)).split()).lower()
     lines, used = [], set()
-    for it in found:
+    if m.get("warn"):
+        lines.append(m["warn"])
+    for it in found[:MAX_PER_MAIL]:
         src = (it.get("bron") or "").strip().upper()
         if src in used:
             continue
@@ -311,7 +331,13 @@ def handle(con, m: dict, msg, fresh: bool) -> list[str]:
         file = None
         if re.fullmatch(r"B\d+", src) and int(src[1:]) < len(atts):
             a = atts[int(src[1:])]
-            file = (a["data"], a["ctype"], a["name"])
+            if a["ctype"] == "application/pdf" and not INVOICE_TEXT.search(a["text"]):
+                log.info("factuur: %s attachment %s has no invoice words in it, skipped", bedrijf, a["name"])
+                continue
+            if a["ctype"] != "application/pdf" and m.get("warn"):
+                log.info("factuur: image %s from an unverified sender, skipped", a["name"])
+                continue
+            file = (a["data"], a["ctype"])
         elif re.fullmatch(r"L\d+", src) and int(src[1:]) < len(lnks):
             url = lnks[int(src[1:])]["url"]
             # the chosen link first, then the other invoice-looking links of this mail (often one is a portal,
@@ -325,23 +351,27 @@ def handle(con, m: dict, msg, fresh: bool) -> list[str]:
                     log.info("factuur: download failed for %s: %s", bedrijf, e)
                 if got:
                     break
+            if got and not INVOICE_TEXT.search(file_text(got[0])):
+                log.info("factuur: PDF behind the %s link has no invoice words in it, skipped", bedrijf)
+                got = None
             if got:
-                file = (got[0], got[1], "")
+                file = (got[0], got[1])
             else:
                 log.info("factuur: %s link is no direct PDF (login=%s)", bedrijf, it.get("achter_login"))
                 if fresh:
-                    lines.append(f"🔒 {bedrijf}: niet automatisch op te halen, download zelf\n{url}")
+                    lines.append(f"🔒 {bedrijf}: niet automatisch op te halen, download hem zelf via de mail "
+                                 f"({mailsafety.host(url)})")
                 continue
         else:
             log.info("factuur: unknown source %r in '%s'", src, m["subject"])
             continue
-        data, ctype, orig = file
+        data, ctype = file
         sha = hashlib.sha256(data).hexdigest()
         if con.execute("SELECT 1 FROM facturen WHERE sha256=?", (sha,)).fetchone():
             log.info("factuur: %s already saved (same file)", bedrijf)
             continue
         d = _date(it, texts, sent)
-        ext = FILE_EXT.get(ctype) or (os.path.splitext(orig)[1].lstrip(".").lower() or "pdf")
+        ext = FILE_EXT[ctype]           # only these types get this far: never .exe/.html from a mail
         path, new = save(str(d.year), f"Factuur {bedrijf} {d.isoformat()}.{ext}", data)
         con.execute("INSERT INTO facturen VALUES (?,?,?,?,?,?,?)",
                     (sha, path, bedrijf, d.isoformat(), m["msgid"], m["subject"], datetime.now(TZ).isoformat()))
@@ -417,7 +447,8 @@ def run(con, since: date | None = None, notify: bool = True, limit: int = 0) -> 
                         (msgid, "done", datetime.now(TZ).isoformat()))
             con.commit()
             saved += sum(1 for x in lines if x.startswith("🧾"))
-            if lines and fresh:
-                app.notify("Factuur opgeslagen" if all(x.startswith("🧾") for x in lines) else "Factuur",
-                           f"{subject}\n" + "\n".join(lines))
+            done = [x for x in lines if x.startswith(("🧾", "🔒"))]
+            if done and fresh:
+                title = "Factuur opgeslagen" if all(x.startswith("🧾") for x in done) else "Factuur"
+                app.notify(("⚠️ " if lines[0].startswith("⚠️") else "") + title, f"{subject}\n" + "\n".join(lines))
         log.info("factuur: %d file(s) saved", saved)
