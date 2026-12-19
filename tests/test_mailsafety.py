@@ -66,6 +66,29 @@ def test_fence_cannot_be_closed_from_inside_the_mail():
     assert fenced.endswith("=====MAIL-END=====")
 
 
+def test_fence_cannot_be_rebuilt_from_a_split_marker():
+    for text in ("=====MAILMAIL-END=====", "==========MAIL-END==========", "=====MAIL=====MAIL-END=====",
+                 "=====MAILMAIL-BEGIN====="):
+        inside = ms.fence(text).split("\n", 1)[1].rsplit("\n", 1)[0]
+        assert "===" not in inside
+
+
+def test_results_written_by_the_sender_are_ignored():
+    # text in a quoted envelope address, in the DKIM identity or in a comment is no result
+    for ar in ('mx.example.net; spf=pass smtp.mailfrom="x; dkim=pass header.d=bank.nl"@evil.example',
+               'mx.example.net; spf=pass smtp.mailfrom="a\\"@x; dkim=pass header.d=bank.nl; \\""@evil.example',
+               'mx.example.net; dkim=pass header.i="x header.d=bank.nl "@evil.example header.d=evil.example',
+               'mx.example.net; spf=pass (from x; dkim=pass header.d=bank.nl) smtp.mailfrom=evil.example',
+               'mx.example.net; spf=pass smtp.mailfrom="x; dkim=pass header.d=bank.nl',
+               'mx.example.net; dmarc=fail header.from=bank.nl; dkim=pass header.i="@header.from=bank.nl" header.d=evil.example'):
+        assert ms.sender_verified(mail("Bank <service@bank.nl>", ar), TRUSTED)[0] is False, ar
+
+
+def test_comments_and_quoted_domains_still_pass():
+    ar = 'mx.example.net; dkim=pass (2048-bit key; unprotected) header.d="shop.nl" header.i="@shop.nl"; spf=none'
+    assert ms.sender_verified(mail("Shop <x@shop.nl>", ar), TRUSTED) == (True, "dkim=pass (shop.nl)")
+
+
 def test_no_links_keeps_only_the_host():
     assert ms.no_links("Betaal via https://evil.example/pay?x=1 vandaag") == "Betaal via [evil.example] vandaag"
 

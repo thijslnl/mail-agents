@@ -21,6 +21,8 @@ messages). The mail is untrusted input. This file lists what is guarded and what
   own domain) can still talk the model into a wrong calendar item, or into saving a PDF that contains invoice
   words. The damage is limited to your own calendar and invoice folder, without links, and the push tells you
   where it came from.
+* Push messages can still show an address written without `https://`, such as `www.example.com`. Some apps make that
+  tappable.
 * The LLM sees the full mail text. Senders you never want sent to a model go in `EXCLUDE_FROM`.
 
 ## Running

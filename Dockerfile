@@ -6,7 +6,7 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 COPY *.py .
-# runs as an unprivileged user (99:100 = nobody:users on Unraid; override with --user / compose "user:");
+# runs as an unprivileged user (99:100; override with --user / compose "user:");
 # the only writable places are /data (state.db) and /tmp
 RUN useradd --uid 99 --gid 100 --no-create-home --home-dir /tmp --shell /usr/sbin/nologin agent
 ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 HOME=/tmp
